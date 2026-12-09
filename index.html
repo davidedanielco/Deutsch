@@ -16,6 +16,10 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <!-- Tailwind CSS (precisa de ligação à internet) -->
     <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Firebase (sincronização entre aparelhos) -->
+    <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Google Font Inter -->
@@ -187,6 +191,9 @@
                     </div>
                 </div>
 
+                <button id="btnSync" class="hidden px-2.5 py-1.5 rounded-lg text-xs font-semibold items-center gap-1.5 transition-all bg-slate-100 text-slate-600" title="Sincronização">
+                    <i id="syncIcon" class="fa-solid fa-cloud"></i><span id="syncText" class="hidden lg:inline">Entrar</span>
+                </button>
                 <button id="backupBadge" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all bg-slate-100 text-slate-600 hover:bg-slate-200" title="Exportar cópia de segurança (JSON)">
                     <i class="fa-solid fa-download"></i><span id="backupText" class="hidden lg:inline">Backup</span>
                 </button>
@@ -330,6 +337,22 @@
             <button class="fmt-btn" data-cmd="undo" title="Anular"><i class="fa-solid fa-rotate-left"></i></button>
             <button class="fmt-btn" data-cmd="redo" title="Refazer"><i class="fa-solid fa-rotate-right"></i></button>
         </div>
+    </div>
+
+    <!-- LOGIN (sincronização) -->
+    <div id="authOverlay" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[65] hidden items-center justify-center p-4">
+        <form id="authForm" class="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 space-y-3 border border-slate-200" autocomplete="on">
+            <div class="flex items-center gap-2"><i class="fa-solid fa-cloud text-blue-600"></i><h3 class="text-lg font-bold text-slate-800">Sincronizar notas</h3></div>
+            <p class="text-xs text-slate-500">Entra com a tua conta para as notas ficarem iguais no PC e no telemóvel.</p>
+            <input id="authEmail" type="email" required placeholder="Email" autocomplete="username" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-[16px] focus:outline-none focus:ring-2 focus:ring-blue-200">
+            <input id="authPass" type="password" required placeholder="Palavra-passe" autocomplete="current-password" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-[16px] focus:outline-none focus:ring-2 focus:ring-blue-200">
+            <p id="authErr" class="hidden text-xs text-red-600 font-semibold"></p>
+            <button type="submit" id="authGo" class="w-full py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-semibold">Entrar</button>
+            <div class="flex justify-between text-xs">
+                <button type="button" id="authForgot" class="text-blue-700 hover:underline">Esqueci-me da palavra-passe</button>
+                <button type="button" id="authLater" class="text-slate-500 hover:underline">Agora não</button>
+            </div>
+        </form>
     </div>
 
     <!-- TOAST -->
@@ -1627,6 +1650,7 @@
             clearTimeout(saveStateTimer);
             saveStateTimer = setTimeout(() => { s.textContent = ''; s.classList.remove('text-emerald-600'); }, 1800);
             updateBackupBadge();
+            scheduleSync();
         } catch (e) {
             showToast('Não foi possível guardar neste navegador. Usa «Backup» para não perder notas.', true);
         }
@@ -2911,6 +2935,208 @@
         document.querySelectorAll('tr[draggable]').forEach(x => x.removeAttribute('draggable'));
     });
 
+
+    // ---------------------------------------------------------------------
+    //  Sincronização entre aparelhos (Firebase: login + Firestore)
+    //  Guarda por categoria só as caixas tuas/editadas (o resto é conteúdo
+    //  de fábrica). Junta alterações por categoria: o que mudaste neste
+    //  aparelho ganha; o resto vem da conta.
+    // ---------------------------------------------------------------------
+    const FB_CONFIG = {
+        apiKey: "AIzaSyBX7Uc4_Dga0SdtbHTOn6TcOrRESbK4F90",
+        authDomain: "deutsch-enciclopedia.firebaseapp.com",
+        projectId: "deutsch-enciclopedia",
+        storageBucket: "deutsch-enciclopedia.firebasestorage.app",
+        messagingSenderId: "578291682429",
+        appId: "1:578291682429:web:02f69565d176efbbf47514"
+    };
+    let fbAuth = null, fbDb = null, fbUser = null, syncReady = false, syncTimer = null, pushing = false, pushAgain = false;
+    let lastPushed = { meta: null, cards: {} };      // o que (achamos que) está na conta
+    let remoteQueued = null, remoteTimer = null, unsubs = [];
+    const metaOf = d => { const m = { ...d }; delete m.cards; delete m.activeTab; delete m.lastBackup; return JSON.stringify(m); };
+    function cardsJson(d) { const o = {}; d.categories.forEach(c => { o[c.id] = JSON.stringify((d.cards[c.id] || []).filter(x => x.edited || x.builtin === false)); }); return o; }
+    const stateHash = st => h32((st.meta || '') + '#' + Object.keys(st.cards || {}).sort().map(k => k + ':' + st.cards[k]).join('|'));
+    const baseKey = () => 'deutsch_sync_base_' + (fbUser ? fbUser.uid : '');
+    function saveBase() { try { localStorage.setItem(baseKey(), JSON.stringify(lastPushed)); } catch (e) { } }
+    function loadBase() { try { const r = localStorage.getItem(baseKey()); return r ? JSON.parse(r) : null; } catch (e) { return null; } }
+    const metaRef = () => fbDb.doc(`users/${fbUser.uid}/state/meta`);
+    const cardsCol = () => fbDb.collection(`users/${fbUser.uid}/cards`);
+
+    function setSync(st) {
+        const b = $('btnSync'); if (!b) return;
+        const M = {
+            off:     ['fa-cloud', 'Entrar', 'bg-slate-100 text-slate-600 hover:bg-slate-200', 'Entrar para sincronizar'],
+            sync:    ['fa-rotate fa-spin', 'A sincronizar', 'bg-blue-50 text-blue-700', 'A sincronizar…'],
+            ok:      ['fa-cloud', 'Sincronizado', 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100', 'Sincronizado · clica para sair da conta'],
+            offline: ['fa-cloud', 'Sem rede', 'bg-amber-100 text-amber-800', 'Sem ligação: guarda neste aparelho e envia quando houver rede'],
+            err:     ['fa-triangle-exclamation', 'Erro', 'bg-red-100 text-red-700', 'Erro na sincronização · clica para tentar de novo']
+        }[st];
+        b.dataset.state = st;
+        b.className = 'px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ' + M[2];
+        $('syncIcon').className = 'fa-solid ' + M[0]; $('syncText').textContent = M[1]; b.title = M[3];
+    }
+
+    function initSync() {
+        if (!window.firebase || !firebase.auth || !firebase.firestore) return;   // sem internet: funciona só neste aparelho
+        try { firebase.initializeApp(FB_CONFIG); } catch (e) { }
+        fbAuth = firebase.auth(); fbDb = firebase.firestore();
+        $('btnSync').classList.remove('hidden');
+        setSync('off');
+        fbAuth.onAuthStateChanged(u => {
+            unsubs.forEach(f => { try { f(); } catch (e) { } }); unsubs = [];
+            fbUser = u; syncReady = false;
+            if (u) { closeAuth(); firstSync(); }
+            else {
+                setSync('off');
+                let skip = false; try { skip = localStorage.getItem('deutsch_login_skip') === '1'; } catch (e) { }
+                if (!skip) openAuth();
+            }
+        });
+    }
+
+    async function firstSync() {
+        setSync('sync');
+        try {
+            flushPending();
+            const [m, c] = await Promise.all([metaRef().get({ source: 'server' }), cardsCol().get({ source: 'server' })]);
+            const remote = { meta: m.exists ? m.data().json : null, cards: {} };
+            c.docs.forEach(d => remote.cards[d.id] = d.data().json);
+            const local = { meta: metaOf(appData), cards: cardsJson(appData) };
+            const base = loadBase();
+            if (!remote.meta) {                                   // conta vazia: envia o que está neste aparelho
+                lastPushed = { meta: null, cards: remote.cards };
+                syncReady = true; await pushRemote();
+                showToast('As tuas notas foram enviadas para a conta.');
+            } else if (base) {                                    // aparelho já sincronizado antes: junta
+                lastPushed = base; syncReady = true; mergeRemote(remote);
+            } else if (stateHash(remote) === stateHash(local) || !hasUserData()) {
+                lastPushed = local; syncReady = true; mergeRemote(remote);
+            } else if (confirm('A tua conta já tem notas guardadas, diferentes das deste aparelho.\n\nOK = usar as notas da conta (antes disso é descarregada uma cópia de segurança das deste aparelho)\nCancelar = enviar as notas deste aparelho para a conta (substituem as da conta)')) {
+                exportData(true);
+                lastPushed = { meta: metaOf(appData), cards: cardsJson(appData) }; syncReady = true; mergeRemote(remote);
+            } else {
+                lastPushed = remote; syncReady = true; await pushRemote();
+            }
+            listen();
+            if ($('btnSync').dataset.state === 'sync') setSync('ok');
+        } catch (e) {
+            console.warn('sync', e);
+            syncReady = false;
+            setSync(e && e.code === 'permission-denied' ? 'err' : 'offline');
+            if (e && e.code === 'permission-denied') showToast('Sem permissão na base de dados: confirma as Regras do Firestore.', true);
+            setTimeout(() => { if (fbUser && !syncReady) firstSync(); }, 30000);
+        }
+    }
+
+    function scheduleSync() {
+        if (!fbUser || !syncReady) return;
+        clearTimeout(syncTimer);
+        syncTimer = setTimeout(() => { syncTimer = null; pushRemote(); }, 1200);
+    }
+    async function pushRemote() {
+        if (!fbUser || !syncReady) return;
+        if (pushing) { pushAgain = true; return; }
+        pushing = true; setSync('sync');
+        try {
+            const meta = metaOf(appData), cards = cardsJson(appData), prev = lastPushed.cards || {};
+            const batch = fbDb.batch(); let n = 0;
+            if (meta !== lastPushed.meta) { batch.set(metaRef(), { json: meta, t: firebase.firestore.FieldValue.serverTimestamp() }); n++; }
+            Object.keys(cards).forEach(id => { if (prev[id] !== cards[id]) { batch.set(cardsCol().doc(id), { json: cards[id] }); n++; } });
+            Object.keys(prev).forEach(id => { if (!(id in cards)) { batch.delete(cardsCol().doc(id)); n++; } });
+            if (n) await batch.commit();
+            lastPushed = { meta, cards }; saveBase();
+            setSync('ok');
+        } catch (e) {
+            console.warn('push', e);
+            setSync(navigator.onLine === false ? 'offline' : 'err');
+            setTimeout(scheduleSync, 15000);
+        }
+        pushing = false;
+        if (pushAgain) { pushAgain = false; pushRemote(); }
+        else if (remoteQueued) tryApplyRemote();
+    }
+
+    function listen() {
+        let meta = lastPushed.meta, cards = { ...(lastPushed.cards || {}) }, gm = false, gc = false;
+        const changed = () => { if (gm && gc) queueRemote({ meta, cards: { ...cards } }); };
+        const onErr = e => { console.warn('listen', e); setSync('offline'); };
+        unsubs.push(metaRef().onSnapshot(s => { gm = true; meta = s.exists ? s.data().json : null; changed(); }, onErr));
+        unsubs.push(cardsCol().onSnapshot(s => { gc = true; cards = {}; s.docs.forEach(d => cards[d.id] = d.data().json); changed(); }, onErr));
+    }
+    function queueRemote(r) {
+        if (!r.meta) return;
+        remoteQueued = r; clearTimeout(remoteTimer); remoteTimer = setTimeout(tryApplyRemote, 400);
+    }
+    function tryApplyRemote() {
+        const r = remoteQueued; if (!r) return;
+        const ae = document.activeElement;
+        // não mexe na página enquanto escreves ou enquanto envia; tenta daqui a pouco
+        if (pushing || syncTimer || pending.size || (ae && (ae.isContentEditable || ae.classList.contains('study-input'))) || dragId || rowDrag) { clearTimeout(remoteTimer); remoteTimer = setTimeout(tryApplyRemote, 1500); return; }
+        remoteQueued = null;
+        if (stateHash(r) === stateHash(lastPushed)) return;   // eco do que este aparelho enviou
+        mergeRemote(r);
+    }
+    // junta a versão da conta com a deste aparelho (por categoria)
+    function mergeRemote(r) {
+        const lm = metaOf(appData), lc = cardsJson(appData), base = lastPushed, bc = base.cards || {};
+        const merged = { meta: lm !== base.meta ? lm : r.meta, cards: {} };
+        new Set([...Object.keys(r.cards), ...Object.keys(lc)]).forEach(id => {
+            const v = lc[id] !== bc[id] ? lc[id] : r.cards[id];
+            if (v !== undefined) merged.cards[id] = v;
+        });
+        lastPushed = r; saveBase();
+        if (stateHash(merged) !== stateHash({ meta: lm, cards: lc })) {
+            let stored;
+            try { stored = JSON.parse(merged.meta); stored.cards = {}; Object.entries(merged.cards).forEach(([k, v]) => { try { stored.cards[k] = JSON.parse(v); } catch (e) { } }); }
+            catch (e) { console.warn('merge', e); return; }
+            stored.activeTab = appData.activeTab; stored.lastBackup = appData.lastBackup;
+            appData = reconcile(stored, false);
+            dupIdx = null;
+            try { localStorage.setItem(STORE_KEY, JSON.stringify(appData)); } catch (e) { }
+            const modalId = !$('modalOverlay').classList.contains('hidden') ? $('modalOverlay').dataset.card : null;
+            renderAll();
+            if (modalId && findCard(modalId)) openModal(modalId);
+        }
+        if (stateHash(merged) !== stateHash(r)) scheduleSync(); else setSync('ok');
+    }
+
+    // ---- janela de login ----
+    function openAuth() { $('authErr').classList.add('hidden'); $('authOverlay').classList.remove('hidden'); $('authOverlay').classList.add('flex'); }
+    function closeAuth() { $('authOverlay').classList.add('hidden'); $('authOverlay').classList.remove('flex'); }
+    function authError(e) {
+        const c = (e && e.code) || '';
+        const msg = /invalid-credential|wrong-password|user-not-found|invalid-email|invalid-login/.test(c) ? 'Email ou palavra-passe errados.'
+            : /too-many-requests/.test(c) ? 'Demasiadas tentativas. Espera uns minutos.'
+            : /network/.test(c) ? 'Sem ligação à internet.' : 'Não foi possível entrar (' + c + ').';
+        $('authErr').textContent = msg; $('authErr').classList.remove('hidden');
+    }
+    $('authForm').addEventListener('submit', async e => {
+        e.preventDefault(); if (!fbAuth) return;
+        $('authGo').disabled = true; $('authGo').textContent = 'A entrar…';
+        try { await fbAuth.signInWithEmailAndPassword($('authEmail').value.trim(), $('authPass').value); $('authPass').value = ''; }
+        catch (err) { authError(err); }
+        $('authGo').disabled = false; $('authGo').textContent = 'Entrar';
+    });
+    $('authLater').addEventListener('click', () => { try { localStorage.setItem('deutsch_login_skip', '1'); } catch (e) { } closeAuth(); showToast('Podes entrar mais tarde no botão da nuvem, no topo.'); });
+    $('authForgot').addEventListener('click', async () => {
+        const em = $('authEmail').value.trim();
+        if (!em) { $('authErr').textContent = 'Escreve primeiro o teu email.'; $('authErr').classList.remove('hidden'); return; }
+        try { await fbAuth.sendPasswordResetEmail(em); showToast('Enviámos um email para mudares a palavra-passe.'); } catch (err) { authError(err); }
+    });
+    $('btnSync').addEventListener('click', () => {
+        if (!fbAuth) return;
+        if (!fbUser) return openAuth();
+        const st = $('btnSync').dataset.state;
+        if (st === 'err' || st === 'offline') { syncReady ? pushRemote() : firstSync(); return; }
+        if (confirm(`Tens sessão iniciada como ${fbUser.email}.\n\nSair da conta neste aparelho? (as notas ficam guardadas aqui e na conta)`)) {
+            flushPending(); clearTimeout(syncTimer); syncTimer = null;
+            (syncReady ? pushRemote() : Promise.resolve()).finally(() => fbAuth.signOut());
+        }
+    });
+    document.addEventListener('visibilitychange', () => { if (document.hidden && syncTimer) { clearTimeout(syncTimer); syncTimer = null; pushRemote(); } });
+    window.addEventListener('online', () => { if (fbUser) { syncReady ? pushRemote() : firstSync(); } });
+    document.addEventListener('focusout', () => { if (remoteQueued) { clearTimeout(remoteTimer); remoteTimer = setTimeout(tryApplyRemote, 600); } });
+
     // ---------------------------------------------------------------------
     //  Arranque
     // ---------------------------------------------------------------------
@@ -2920,6 +3146,7 @@
         renderAll();
         saveData();
         try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { }
+        initSync();
     }
     document.addEventListener('DOMContentLoaded', init);
     if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
